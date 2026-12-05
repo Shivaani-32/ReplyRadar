@@ -432,7 +432,7 @@ var RR = (function () {
     var batchSize = Math.max(5, Math.min(cfg.BATCH_SIZE_THREADS, 50));
     var cp = RRStore.getCheckpoint('runFollowUps_discover');
     var offset = parseInt(cp.cursor || '0', 10) || 0;
-    var query = 'in:sent newer_than:30d';
+    var query = 'in:sent newer_than:' + Math.max(1, cfg.LOOKBACK_DAYS || 90) + 'd';
 
     while (!isOverTime()) {
       var threads = RRGmail.searchThreads(query, offset, batchSize);
