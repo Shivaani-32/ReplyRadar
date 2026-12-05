@@ -1,0 +1,10 @@
+**/**
+!appsscript.json
+!src/*.js
+.git/**
+node_modules/**
+tests/**
+README.md
+.clasp.json
+.clasp.json.example
+.gitignore
