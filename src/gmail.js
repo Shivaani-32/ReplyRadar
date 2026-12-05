@@ -246,6 +246,7 @@ var RRGmail = (function () {
 
   return {
     LABELS: LABELS,
+    getLabelNames: getLabelNames,
     getOrCreateLabel_: getOrCreateLabel_,
     ensureLabels: ensureLabels,
     getMyEmails_: getMyEmails_,
