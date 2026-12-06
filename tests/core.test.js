@@ -270,10 +270,9 @@ test('parseWorkHours and parseWorkDays', () => {
 test('triggerPlan defines required automated schedules', () => {
   const plan = core.triggerPlan();
   const by = Object.fromEntries(plan.map(p => [p.handler, p.schedule]));
-  assert.deepEqual(by.runFollowUps, { type: 'hours', every: 1 });
-  assert.deepEqual(by.runFreeSlots, { type: 'minutes', every: 15 });
-  assert.deepEqual(by.learnFromHistory, { type: 'days', every: 1, atHour: 3 });
-  assert.deepEqual(by.backtest, { type: 'weeks', every: 1, onWeekDay: 'SUNDAY', atHour: 4 });
+  // Workspace add-ons allow one time-driven trigger; dispatcher runs all jobs.
+  assert.deepEqual(by.runScheduledJobs, { type: 'hours', every: 1 });
+  assert.equal(Object.keys(by).length, 1);
 });
 
 test('canPingNow enforces reminder cooldown (prevents duplicates)', () => {

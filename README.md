@@ -98,7 +98,7 @@ Prereqs: Node.js (for tests), `clasp` installed (`npm i -g @google/clasp`).
    - Creates labels: `RR/waiting`, `RR/overdue`, `RR/ghosted`, `RR/returned`, `RR/free-15`, `RR/free-30`, `RR/free-60`.
    - Creates/refreshes managed time-driven triggers automatically (idempotent; rerun `setup()` safely to repair schedules/duplicates):
      - `runFollowUps` — every 1 hour
-     - `runFreeSlots` — every 15 minutes (work-day/work-hour window checks apply inside the job)
+     - `runFreeSlots` — every 1 hour (Workspace Add-on trigger minimum) (work-day/work-hour window checks apply inside the job)
      - `learnFromHistory` — daily at 03:00 (script timezone)
      - `backtest` — weekly Sunday at 04:00 (script timezone)
    - Logs the spreadsheet URL.

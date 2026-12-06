@@ -561,10 +561,8 @@ var RRCore = (function () {
    */
   function triggerPlan() {
     return [
-      { handler: 'runFollowUps', schedule: { type: 'hours', every: 1 } },
-      { handler: 'runFreeSlots', schedule: { type: 'minutes', every: 15 } },
-      { handler: 'learnFromHistory', schedule: { type: 'days', every: 1, atHour: 3 } },
-      { handler: 'backtest', schedule: { type: 'weeks', every: 1, onWeekDay: 'SUNDAY', atHour: 4 } }
+      // Workspace add-ons are limited to one time-driven trigger; dispatcher handles all jobs.
+      { handler: 'runScheduledJobs', schedule: { type: 'hours', every: 1 } }
     ];
   }
 

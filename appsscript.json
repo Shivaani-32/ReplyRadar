@@ -1,7 +1,32 @@
 {
   "timeZone": "Asia/Kolkata",
-  "dependencies": {
-  },
+  "dependencies": {},
   "exceptionLogging": "STACKDRIVER",
-  "runtimeVersion": "V8"
+  "runtimeVersion": "V8",
+  "oauthScopes": [
+    "https://www.googleapis.com/auth/gmail.addons.execute",
+    "https://www.googleapis.com/auth/gmail.modify",
+    "https://www.googleapis.com/auth/calendar.readonly",
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/script.scriptapp"
+  ],
+  "addOns": {
+    "common": {
+      "name": "ReplyRadar",
+      "logoUrl": "https://www.gstatic.com/images/icons/material/system/1x/mark_email_unread_black_24dp.png",
+      "layoutProperties": {
+        "primaryColor": "#1a73e8"
+      },
+      "homepageTrigger": {
+        "runFunction": "buildAddOnHomepage",
+        "enabled": true
+      }
+    },
+    "gmail": {
+      "homepageTrigger": {
+        "runFunction": "buildAddOnHomepage",
+        "enabled": true
+      }
+    }
+  }
 }

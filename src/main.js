@@ -13,7 +13,7 @@
 var RR = (function () {
   'use strict';
 
-  var TRIGGER_FNAMES = ['runFollowUps', 'runFreeSlots', 'learnFromHistory', 'backtest'];
+  var TRIGGER_FNAMES = ['runScheduledJobs', 'runFollowUps', 'runFreeSlots', 'learnFromHistory', 'backtest'];
 
   function nowMs_() { return Date.now(); }
 
@@ -1091,6 +1091,47 @@ var RR = (function () {
     return lines.join('\n');
   }
 
+  function runScheduledJobs() {
+    var cfg = RRStore.getConfig();
+    var results = {};
+    // Always run hourly jobs
+    results.runFollowUps = runFollowUps();
+    results.runFreeSlots = runFreeSlots();
+
+    // Daily learn (once per day)
+    try {
+      var tz = cfg.TIMEZONE || Session.getScriptTimeZone() || 'UTC';
+      var today = RRStore.getTodayDateStr_(tz);
+      var learnCp = RRStore.getCheckpoint('job_status_learnFromHistory');
+      var lastLearnDay = learnCp && learnCp.extra && learnCp.extra.lastRunIso ? RRStore.getTodayDateStr_(tz) : '';
+      // Use checkpoint date guard
+      var learnGuard = RRStore.getCheckpoint('schedule_learn_daily');
+      if (!learnGuard.extra || learnGuard.extra.date !== today) {
+        results.learnFromHistory = learnFromHistory();
+        RRStore.setCheckpoint('schedule_learn_daily', today, { date: today, atIso: new Date().toISOString() });
+      } else {
+        results.learnFromHistory = { status: 'skipped_already_ran_today' };
+      }
+    } catch (e) {
+      results.learnFromHistory = { status: 'error', error: String(e) };
+    }
+
+    // Weekly backtest (once every 7 days)
+    try {
+      var btGuard = RRStore.getCheckpoint('schedule_backtest_weekly');
+      var last = btGuard && btGuard.extra && btGuard.extra.atMs ? Number(btGuard.extra.atMs) : 0;
+      if (!last || (nowMs_() - last) >= 7 * 24 * 3600000) {
+        results.backtest = backtest();
+        RRStore.setCheckpoint('schedule_backtest_weekly', String(nowMs_()), { atMs: nowMs_(), atIso: new Date().toISOString() });
+      } else {
+        results.backtest = { status: 'skipped_not_due' };
+      }
+    } catch (e) {
+      results.backtest = { status: 'error', error: String(e) };
+    }
+    return results;
+  }
+
   // ---- Public API ----
   return {
     setup: setup,
@@ -1099,7 +1140,8 @@ var RR = (function () {
     learnFromHistory: learnFromHistory,
     runFollowUps: runFollowUps,
     runFreeSlots: runFreeSlots,
-    backtest: backtest
+    backtest: backtest,
+    runScheduledJobs: runScheduledJobs
   };
 })();
 
@@ -1110,3 +1152,4 @@ function learnFromHistory() { return RR.learnFromHistory(); }
 function runFollowUps() { return RR.runFollowUps(); }
 function runFreeSlots() { return RR.runFreeSlots(); }
 function backtest() { return RR.backtest(); }
+function runScheduledJobs() { return RR.runScheduledJobs(); }
