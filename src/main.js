@@ -13,7 +13,7 @@
 var RR = (function () {
   'use strict';
 
-  var TRIGGER_FNAMES = ['runFollowUps', 'runFreeSlots', 'learnFromHistory'];
+  var TRIGGER_FNAMES = ['runFollowUps', 'runFreeSlots', 'learnFromHistory', 'backtest'];
 
   function nowMs_() { return Date.now(); }
 
@@ -22,6 +22,108 @@ var RR = (function () {
     return function () {
       return (Date.now() - startMs) > limit;
     };
+  }
+
+  function withJobLock_(jobName, fn) {
+    var lock = LockService.getScriptLock();
+    var got = false;
+    try {
+      got = lock.tryLock(5000);
+    } catch (e) {
+      got = false;
+    }
+    if (!got) {
+      RRStore.logEvent({ level: 'WARN', job: jobName, action: 'skipped_lock', details: 'Another execution is running; skipped to prevent overlap.', dryRun: RRStore.getConfig().DRY_RUN });
+      return { status: 'skipped_lock', job: jobName };
+    }
+    try {
+      return fn();
+    } finally {
+      try { lock.releaseLock(); } catch (e) {}
+    }
+  }
+
+  function runJob_(jobName, fn) {
+    var start = nowMs_();
+    var cfg = RRStore.getConfig();
+    return withJobLock_(jobName, function () {
+      try {
+        var result = fn(cfg, start) || {};
+        var durationMs = nowMs_() - start;
+        var stats = result.stats || result;
+        RRStore.recordJobRun(jobName, stats, durationMs, true, result.summary || JSON.stringify(stats));
+        maybeWriteDailySummary_(cfg);
+        return result;
+      } catch (e) {
+        var durationMs2 = nowMs_() - start;
+        RRStore.logEvent({ level: 'ERROR', job: jobName, action: 'error', details: String(e && e.stack || e), dryRun: cfg.DRY_RUN });
+        try { RRStore.recordJobRun(jobName, { errors: 1 }, durationMs2, false, String(e)); } catch (e2) {}
+        throw e;
+      }
+    });
+  }
+
+  function writeWeeklyDigest_(cfg) {
+    try {
+      var ss = RRStore.getOrCreateSpreadsheet_();
+      var sheet = ss.getSheetByName('Summary');
+      if (!sheet || sheet.getLastRow() < 2) return null;
+      var headers = sheet.getRange(1,1,1,sheet.getLastColumn()).getValues()[0];
+      var values = sheet.getRange(2,1,sheet.getLastRow()-1,headers.length).getValues();
+      var now = new Date();
+      var cutoff = now.getTime() - 7 * 24 * 3600000;
+      var totals = { runs:0, threadsScanned:0, remindersTriggered:0, repliesDetected:0, snoozedReturned:0, samplesAdded:0, errors:0 };
+      for (var i=0;i<values.length;i++) {
+        var row = {};
+        headers.forEach(function(h,idx){ row[h]=values[i][idx]; });
+        var tz = cfg.TIMEZONE || Session.getScriptTimeZone() || 'UTC';
+        if (row.date instanceof Date) { try { row.date = Utilities.formatDate(row.date, tz, 'yyyy-MM-dd'); } catch(e) { row.date = new Date(row.date).toISOString().slice(0,10); } }
+        else { row.date = String(row.date || '').slice(0,10); }
+        // include if date is within last 7 days (date is yyyy-mm-dd)
+        var d = new Date(String(row.date) + 'T00:00:00Z');
+        if (isNaN(d.getTime()) || d.getTime() < cutoff) continue;
+        var t = RRCore.aggregateSummaryRows([row], row.date);
+        Object.keys(totals).forEach(function(k){ totals[k] += Number(t[k]||0); });
+      }
+      var digest = { periodDays: 7, generatedAt: now.toISOString(), totals: totals, lastBacktest: RRStore.getLastBacktestResult() };
+      RRStore.logEvent({ level:'INFO', job:'summary', action:'weekly_digest', details: JSON.stringify(digest), dryRun: cfg.DRY_RUN });
+      RRStore.setCheckpoint('weekly_digest', now.toISOString(), digest);
+      return digest;
+    } catch (e) {
+      RRStore.logEvent({ level:'WARN', job:'summary', action:'weekly_digest_error', details: String(e), dryRun: cfg.DRY_RUN });
+      return null;
+    }
+  }
+
+  function maybeWriteDailySummary_(cfg) {
+    try {
+      var tz = cfg.TIMEZONE || Session.getScriptTimeZone() || 'UTC';
+      var today = RRStore.getTodayDateStr_(tz);
+      // Build summary from Summary sheet rows for today (always refresh; do not freeze first write).
+      var ss = RRStore.getOrCreateSpreadsheet_();
+      var sheet = ss.getSheetByName('Summary');
+      if (!sheet || sheet.getLastRow() < 2) return;
+      var headers = sheet.getRange(1,1,1,sheet.getLastColumn()).getValues()[0];
+      var values = sheet.getRange(2,1,sheet.getLastRow()-1,headers.length).getValues();
+      var rows = [];
+      for (var i=0;i<values.length;i++) {
+        var row = {};
+        headers.forEach(function(h,idx){ row[h]=values[i][idx]; });
+        if (row.date instanceof Date) { try { row.date = Utilities.formatDate(row.date, tz, 'yyyy-MM-dd'); } catch(e) { row.date = new Date(row.date).toISOString().slice(0,10); } }
+        else { row.date = String(row.date || '').slice(0,10); }
+        rows.push(row);
+      }
+      var totals = RRCore.aggregateSummaryRows(rows, today);
+      var cp = RRStore.getCheckpoint('daily_summary');
+      var prev = (cp && cp.extra && cp.extra.date === today) ? cp.extra : null;
+      var changed = !prev || JSON.stringify(prev.totals || {}) !== JSON.stringify(totals);
+      RRStore.setCheckpoint('daily_summary', today, { date: today, totals: totals, atIso: new Date().toISOString() });
+      if (changed) {
+        RRStore.logEvent({ level:'INFO', job:'summary', action:'daily_summary', details: JSON.stringify({ date: today, totals: totals }), dryRun: cfg.DRY_RUN });
+      }
+    } catch (e) {
+      // non-fatal
+    }
   }
 
   function getTzOffsetMinutes_(tz, date) {
@@ -54,40 +156,112 @@ var RR = (function () {
     var ss = RRStore.getOrCreateSpreadsheet_();
     RRStore.ensureConfigDefaults_();
     var createdLabels = RRGmail.ensureLabels();
-    var triggers = ensureTriggers_();
+    var triggers = enforceTriggerPlan_(); // idempotent: removes managed triggers and recreates desired schedule
+
+    var plan = RRCore.triggerPlan().map(function (p) {
+      var s = p.schedule;
+      if (s.type === 'minutes') return p.handler + ': every ' + s.every + ' min';
+      if (s.type === 'hours') return p.handler + ': every ' + s.every + ' hour(s)';
+      if (s.type === 'days') return p.handler + ': daily @' + s.atHour + ':00';
+      if (s.type === 'weeks') return p.handler + ': weekly ' + s.onWeekDay + ' @' + s.atHour + ':00';
+      return p.handler;
+    });
 
     var msg = 'ReplyRadar setup complete.\n' +
       'Spreadsheet: ' + ss.getUrl() + '\n' +
       'Labels ensured: ' + RRGmail.getLabelNames().join(', ') + '\n' +
       (createdLabels.length ? ('New labels created: ' + createdLabels.join(', ') + '\n') : '') +
-      'Triggers: ' + triggers.map(function (t) { return t.handlerFunction + ':' + t.eventType; }).join(', ') + '\n' +
+      'Triggers (managed): ' + triggers.map(function (t) { return t.handlerFunction; }).join(', ') + '\n' +
+      'Schedule:\n- ' + plan.join('\n- ') + '\n' +
       'DRY_RUN is ' + (RRStore.getConfig().DRY_RUN ? 'ON (safe). No Gmail changes will be made.' : 'OFF. Gmail changes WILL be made.');
     RRStore.logEvent({ level: 'INFO', job: 'setup', action: 'setup', details: msg, dryRun: RRStore.getConfig().DRY_RUN });
     Logger.log(msg);
     return msg;
   }
 
+  function triggerScheduleKey_(spec) {
+    var s = spec.schedule || {};
+    return spec.handler + '|' + s.type + '|' + (s.every || '') + '|' + (s.atHour || '') + '|' + (s.onWeekDay || '');
+  }
+
   function ensureTriggers_() {
+    var plan = RRCore.triggerPlan();
+    var desired = {};
+    plan.forEach(function (p) { desired[p.handler] = p; });
+
     var existing = ScriptApp.getProjectTriggers();
-    var have = {};
-    existing.forEach(function (t) { have[t.getHandlerFunction()] = true; });
+    // Remove duplicate/obsolete RR triggers: keep one matching trigger per handler.
+    var kept = {};
+    existing.forEach(function (t) {
+      var fn = t.getHandlerFunction();
+      if (!desired[fn]) return; // leave unrelated triggers alone
+      // Apps Script doesn't expose full schedule details reliably; keep first, delete extras.
+      if (kept[fn]) {
+        ScriptApp.deleteTrigger(t);
+      } else {
+        kept[fn] = t;
+      }
+    });
 
+    // Create missing triggers according to plan
+    plan.forEach(function (spec) {
+      if (kept[spec.handler]) return;
+      var builder = ScriptApp.newTrigger(spec.handler).timeBased();
+      var s = spec.schedule;
+      if (s.type === 'minutes') {
+        builder.everyMinutes(s.every);
+      } else if (s.type === 'hours') {
+        builder.everyHours(s.every);
+      } else if (s.type === 'days') {
+        builder.everyDays(s.every || 1);
+        if (typeof s.atHour === 'number') builder.atHour(s.atHour);
+      } else if (s.type === 'weeks') {
+        builder.everyWeeks(s.every || 1);
+        if (s.onWeekDay && ScriptApp.WeekDay[s.onWeekDay]) builder.onWeekDay(ScriptApp.WeekDay[s.onWeekDay]);
+        if (typeof s.atHour === 'number') builder.atHour(s.atHour);
+      } else {
+        throw new Error('Unknown trigger schedule type: ' + s.type);
+      }
+      builder.create();
+    });
+
+    // For schedule changes (e.g. runFreeSlots hourly -> 15min), we can't always inspect old schedule.
+    // Recreate managed triggers when setup() is run to enforce desired schedule.
+    // (Safe: idempotent and only touches RR handlers.)
+    // To avoid churn on every run, we only recreate if handler is in a "needs refresh" set passed by setup.
+    return listManagedTriggers_();
+  }
+
+  function enforceTriggerPlan_() {
+    var plan = RRCore.triggerPlan();
+    var desiredHandlers = {};
+    plan.forEach(function (p) { desiredHandlers[p.handler] = true; });
+    var existing = ScriptApp.getProjectTriggers();
+    // Delete all managed triggers then recreate from plan. This guarantees schedule updates.
+    existing.forEach(function (t) {
+      if (desiredHandlers[t.getHandlerFunction()]) ScriptApp.deleteTrigger(t);
+    });
+    plan.forEach(function (spec) {
+      var builder = ScriptApp.newTrigger(spec.handler).timeBased();
+      var s = spec.schedule;
+      if (s.type === 'minutes') builder.everyMinutes(s.every);
+      else if (s.type === 'hours') builder.everyHours(s.every);
+      else if (s.type === 'days') { builder.everyDays(s.every || 1); if (typeof s.atHour === 'number') builder.atHour(s.atHour); }
+      else if (s.type === 'weeks') { builder.everyWeeks(s.every || 1); if (s.onWeekDay && ScriptApp.WeekDay[s.onWeekDay]) builder.onWeekDay(ScriptApp.WeekDay[s.onWeekDay]); if (typeof s.atHour === 'number') builder.atHour(s.atHour); }
+      builder.create();
+    });
+    return listManagedTriggers_();
+  }
+
+  function listManagedTriggers_() {
+    var desiredHandlers = {};
+    RRCore.triggerPlan().forEach(function (p) { desiredHandlers[p.handler] = true; });
     var result = [];
-    // Hourly follow-ups
-    if (!have['runFollowUps']) {
-      ScriptApp.newTrigger('runFollowUps').timeBased().everyHours(1).create();
-    }
-    // Hourly free slots
-    if (!have['runFreeSlots']) {
-      ScriptApp.newTrigger('runFreeSlots').timeBased().everyHours(1).create();
-    }
-    // Daily learn
-    if (!have['learnFromHistory']) {
-      ScriptApp.newTrigger('learnFromHistory').timeBased().everyDays(1).atHour(3).create();
-    }
-
     ScriptApp.getProjectTriggers().forEach(function (t) {
-      result.push({ handlerFunction: t.getHandlerFunction(), eventType: String(t.getEventType()) });
+      var fn = t.getHandlerFunction();
+      if (desiredHandlers[fn]) {
+        result.push({ handlerFunction: fn, eventType: String(t.getEventType()), uid: t.getUniqueId() });
+      }
     });
     return result;
   }
@@ -135,6 +309,12 @@ var RR = (function () {
   function learnFromHistory() {
     var start = nowMs_();
     var cfg = RRStore.getConfig();
+    var lock = LockService.getScriptLock();
+    if (!lock.tryLock(5000)) {
+      RRStore.logEvent({ level: 'WARN', job: 'learnFromHistory', action: 'skipped_lock', details: 'Skipped overlapping execution.', dryRun: cfg.DRY_RUN });
+      return { status: 'skipped_lock' };
+    }
+    try {
     var isOverTime = runtimeGuard_(start, cfg);
     var myEmails = RRGmail.getMyEmails_();
     var lookbackDays = Math.max(1, cfg.LOOKBACK_DAYS);
@@ -156,7 +336,10 @@ var RR = (function () {
         // Done; reset checkpoint
         RRStore.setCheckpoint('learnFromHistory', '0', { doneAt: new Date().toISOString(), lastRunSamplesAdded: samplesAdded });
         RRStore.logEvent({ level: 'INFO', job: 'learnFromHistory', action: 'complete', details: 'scanned=' + threadsScanned + ' samplesAdded=' + samplesAdded + ' contacts=' + Object.keys(contactsUpdated).length, dryRun: cfg.DRY_RUN });
-        return { status: 'complete', threadsScanned: threadsScanned, samplesAdded: samplesAdded, contacts: Object.keys(contactsUpdated).length };
+        var __r = { status: 'complete', scanned: threadsScanned, samplesAdded: samplesAdded, contacts: Object.keys(contactsUpdated).length };
+        RRStore.recordJobRun('learnFromHistory', __r, nowMs_()-start, true, JSON.stringify(__r));
+        maybeWriteDailySummary_(cfg);
+        return __r;
       }
 
       for (var i = 0; i < threads.length; i++) {
@@ -191,19 +374,38 @@ var RR = (function () {
         // No more results
         RRStore.setCheckpoint('learnFromHistory', '0', { doneAt: new Date().toISOString(), lastRunSamplesAdded: samplesAdded });
         RRStore.logEvent({ level: 'INFO', job: 'learnFromHistory', action: 'complete', details: 'scanned=' + threadsScanned + ' samplesAdded=' + samplesAdded + ' contacts=' + Object.keys(contactsUpdated).length, dryRun: cfg.DRY_RUN });
-        return { status: 'complete', threadsScanned: threadsScanned, samplesAdded: samplesAdded, contacts: Object.keys(contactsUpdated).length };
+        var __r = { status: 'complete', scanned: threadsScanned, samplesAdded: samplesAdded, contacts: Object.keys(contactsUpdated).length };
+        RRStore.recordJobRun('learnFromHistory', __r, nowMs_()-start, true, JSON.stringify(__r));
+        maybeWriteDailySummary_(cfg);
+        return __r;
       }
     }
 
     RRStore.setCheckpoint('learnFromHistory', String(offset), { inProgress: true, partialSamplesAdded: samplesAdded });
     RRStore.logEvent({ level: 'INFO', job: 'learnFromHistory', action: 'checkpoint', details: 'offset=' + offset + ' scanned=' + threadsScanned + ' samplesAdded=' + samplesAdded, dryRun: cfg.DRY_RUN });
-    return { status: 'checkpointed', offset: offset, threadsScanned: threadsScanned, samplesAdded: samplesAdded };
+    var __r2 = { status: 'checkpointed', offset: offset, scanned: threadsScanned, samplesAdded: samplesAdded };
+    RRStore.recordJobRun('learnFromHistory', __r2, nowMs_()-start, true, JSON.stringify(__r2));
+    maybeWriteDailySummary_(cfg);
+    return __r2;
+    } catch (e) {
+      RRStore.logEvent({ level: 'ERROR', job: 'learnFromHistory', action: 'error', details: String(e && e.stack || e), dryRun: cfg.DRY_RUN });
+      try { RRStore.recordJobRun('learnFromHistory', { errors: 1 }, nowMs_()-start, false, String(e)); } catch (e2) {}
+      throw e;
+    } finally {
+      try { lock.releaseLock(); } catch (e) {}
+    }
   }
   // ---- Follow-ups ----
 
   function runFollowUps() {
     var start = nowMs_();
     var cfg = RRStore.getConfig();
+    var lock = LockService.getScriptLock();
+    if (!lock.tryLock(5000)) {
+      RRStore.logEvent({ level: 'WARN', job: 'runFollowUps', action: 'skipped_lock', details: 'Skipped overlapping execution.', dryRun: cfg.DRY_RUN });
+      return { status: 'skipped_lock' };
+    }
+    try {
     var isOverTime = runtimeGuard_(start, cfg);
     var myEmails = RRGmail.getMyEmails_();
     var tz = cfg.TIMEZONE || Session.getScriptTimeZone() || 'UTC';
@@ -211,9 +413,22 @@ var RR = (function () {
     var wh = workHoursObj_(cfg);
     var wd = workDaysObj_(cfg);
 
-    var stats = { scanned: 0, newWaiting: 0, replied: 0, pinged: 0, deferred: 0, ghosted: 0, errors: 0 };
+    var stats = { scanned: 0, newWaiting: 0, replied: 0, pinged: 0, deferred: 0, ghosted: 0, errors: 0, skipped: 0 };
 
-    RRStore.logEvent({ level: 'INFO', job: 'runFollowUps', action: 'start', details: 'dryRun=' + cfg.DRY_RUN, dryRun: cfg.DRY_RUN });
+    // Meeting-aware deferral (one check per run)
+    var inMeetingNow = false;
+    if (cfg.MEETING_AWARE_DEFERRAL) {
+      try {
+        var now = new Date();
+        var busyNow = RRCalendar.getBusyIntervals(new Date(now.getTime() - 60000), new Date(now.getTime() + 5 * 60000), { ignoreDeclined: true, ignoreTransparent: true, ignoreAllDay: false });
+        inMeetingNow = RRCore.isInMeetingNow(busyNow, now.getTime());
+      } catch (e) {
+        RRStore.logEvent({ level: 'WARN', job: 'runFollowUps', action: 'meeting_check_error', details: String(e), dryRun: cfg.DRY_RUN });
+        inMeetingNow = false; // fail open
+      }
+    }
+
+    RRStore.logEvent({ level: 'INFO', job: 'runFollowUps', action: 'start', details: 'dryRun=' + cfg.DRY_RUN + ' inMeetingNow=' + inMeetingNow, dryRun: cfg.DRY_RUN });
 
     // 1) Process existing RR/waiting labeled threads
     var waitingLabel = GmailApp.getUserLabelByName(RRGmail.LABELS.WAITING);
@@ -230,7 +445,7 @@ var RR = (function () {
           if (isOverTime()) break;
           stats.scanned++;
           try {
-            processWaitingThread_(threads[i], cfg, myEmails, tzOffsetMin, wh, wd, stats);
+            processWaitingThread_(threads[i], cfg, myEmails, tzOffsetMin, wh, wd, stats, inMeetingNow);
           } catch (e) {
             stats.errors++;
             RRStore.logEvent({ level: 'ERROR', job: 'runFollowUps', action: 'thread_error', threadId: threads[i].getId(), details: String(e), dryRun: cfg.DRY_RUN });
@@ -252,10 +467,19 @@ var RR = (function () {
 
     RRStore.logEvent({ level: 'INFO', job: 'runFollowUps', action: 'complete', details: JSON.stringify(stats), dryRun: cfg.DRY_RUN });
     Logger.log('runFollowUps: ' + JSON.stringify(stats));
+    RRStore.recordJobRun('runFollowUps', stats, nowMs_() - start, true, JSON.stringify(stats));
+    maybeWriteDailySummary_(cfg);
     return stats;
+    } catch (e) {
+      RRStore.logEvent({ level: 'ERROR', job: 'runFollowUps', action: 'error', details: String(e && e.stack || e), dryRun: cfg.DRY_RUN });
+      try { RRStore.recordJobRun('runFollowUps', { errors: 1 }, nowMs_() - start, false, String(e)); } catch (e2) {}
+      throw e;
+    } finally {
+      try { lock.releaseLock(); } catch (e) {}
+    }
   }
 
-  function processWaitingThread_(thread, cfg, myEmails, tzOffsetMin, wh, wd, stats) {
+  function processWaitingThread_(thread, cfg, myEmails, tzOffsetMin, wh, wd, stats, inMeetingNow) {
     var threadId = thread.getId();
     var messages = RRGmail.getThreadMessages_(thread, myEmails);
     var nonDraft = messages.filter(function (m) { return !m.isDraft; });
@@ -379,6 +603,11 @@ var RR = (function () {
       }
     }
 
+    // SLA override (VIP/domain rules)
+    var slaRules = RRCore.parseSlaRules((cfg.SLA_RULES || ''));
+    var slaHours = RRCore.matchSlaHours(info.contact || (contact2 && contact2.email) || '', slaRules);
+    var eff = RRCore.effectiveThresholdHours({ expectedHours: expectedHours, k: k, minWaitHours: cfg.MIN_WAIT_HOURS, slaHours: slaHours });
+
     // Overdue decision
     var decision = RRCore.isOverdue({
       lastSentMs: info.lastSentMs,
@@ -391,9 +620,34 @@ var RR = (function () {
       workDays: wd,
       tzOffsetMinutes: tzOffsetMin
     });
+    // Apply SLA threshold override if present
+    if (eff.source === 'sla') {
+      decision.thresholdHours = eff.thresholdHours;
+      decision.overdue = decision.elapsedHours >= eff.thresholdHours;
+      decision.thresholdSource = 'sla';
+    } else {
+      decision.thresholdSource = 'adaptive';
+    }
 
     if (!decision.overdue) {
       if (!cfg.DRY_RUN) RRStore.upsertWaiting(waitingRow);
+      return;
+    }
+
+    // Meeting-aware deferral
+    if (inMeetingNow && cfg.MEETING_AWARE_DEFERRAL) {
+      RRStore.logEvent({ level: 'INFO', job: 'runFollowUps', action: 'deferred_in_meeting', threadId: threadId, contact: contactKey2,
+        details: 'Overdue but user is in a meeting now; deferring nudge. thresholdSource=' + (decision.thresholdSource || 'adaptive'), dryRun: cfg.DRY_RUN });
+      stats.deferred++;
+      return;
+    }
+
+    // Cooldown guard (prevents duplicate reminders)
+    var cooldown = RRCore.canPingNow({ lastPingMs: waitingRow.lastPingMs, nowMs: nowMs_(), cooldownHours: cfg.REMINDER_COOLDOWN_HOURS || 24 });
+    if (!cooldown.ok) {
+      RRStore.logEvent({ level: 'INFO', job: 'runFollowUps', action: 'skipped_cooldown', threadId: threadId, contact: contactKey2,
+        details: 'Overdue but cooldown active. hoursSincePing=' + (cooldown.hoursSince || 0).toFixed(2) + ' cooldownH=' + (cfg.REMINDER_COOLDOWN_HOURS || 24), dryRun: cfg.DRY_RUN });
+      stats.skipped = (stats.skipped || 0) + 1;
       return;
     }
 
@@ -413,12 +667,12 @@ var RR = (function () {
     // Nudge
     if (cfg.DRY_RUN) {
       RRStore.logEvent({ level: 'INFO', job: 'runFollowUps', action: 'would_nudge', threadId: threadId, contact: contactKey2,
-        details: 'Would add RR/overdue, move to inbox, mark unread. elapsedH=' + decision.elapsedHours.toFixed(2) + ' thresholdH=' + decision.thresholdHours.toFixed(2) + ' k=' + k, dryRun: true });
+        details: 'Would add RR/overdue, move to inbox, mark unread. elapsedH=' + decision.elapsedHours.toFixed(2) + ' thresholdH=' + decision.thresholdHours.toFixed(2) + ' source=' + (decision.thresholdSource||'adaptive') + ' k=' + k, dryRun: true });
     } else {
       RRGmail.markOverdueAndNudge_(thread);
       RRStore.incrementRemindersSentToday(cfg, 1);
       RRStore.logEvent({ level: 'INFO', job: 'runFollowUps', action: 'nudged', threadId: threadId, contact: contactKey2,
-        details: 'Added RR/overdue, moved to inbox, marked unread. elapsedH=' + decision.elapsedHours.toFixed(2) + ' thresholdH=' + decision.thresholdHours.toFixed(2) + ' k=' + k, dryRun: false });
+        details: 'Added RR/overdue, moved to inbox, marked unread. elapsedH=' + decision.elapsedHours.toFixed(2) + ' thresholdH=' + decision.thresholdHours.toFixed(2) + ' source=' + (decision.thresholdSource||'adaptive') + ' k=' + k, dryRun: false });
       waitingRow.lastPingMs = nowMs_();
       waitingRow.pingCount = (waitingRow.pingCount || 0) + 1;
       waitingRow.status = 'waiting';
@@ -508,6 +762,12 @@ var RR = (function () {
   function runFreeSlots() {
     var start = nowMs_();
     var cfg = RRStore.getConfig();
+    var lock = LockService.getScriptLock();
+    if (!lock.tryLock(5000)) {
+      RRStore.logEvent({ level: 'WARN', job: 'runFreeSlots', action: 'skipped_lock', details: 'Skipped overlapping execution.', dryRun: cfg.DRY_RUN });
+      return { status: 'skipped_lock' };
+    }
+    try {
     var isOverTime = runtimeGuard_(start, cfg);
     var tz = cfg.TIMEZONE || Session.getScriptTimeZone() || 'UTC';
     var tzOffsetMin = getTzOffsetMinutes_(tz, new Date());
@@ -620,7 +880,16 @@ var RR = (function () {
 
     RRStore.logEvent({ level: 'INFO', job: 'runFreeSlots', action: 'complete', details: JSON.stringify(stats), dryRun: cfg.DRY_RUN });
     Logger.log('runFreeSlots: ' + JSON.stringify(stats));
+    RRStore.recordJobRun('runFreeSlots', stats, nowMs_() - start, true, JSON.stringify(stats));
+    maybeWriteDailySummary_(cfg);
     return stats;
+    } catch (e) {
+      RRStore.logEvent({ level: 'ERROR', job: 'runFreeSlots', action: 'error', details: String(e && e.stack || e), dryRun: cfg.DRY_RUN });
+      try { RRStore.recordJobRun('runFreeSlots', { errors: 1 }, nowMs_() - start, false, String(e)); } catch (e2) {}
+      throw e;
+    } finally {
+      try { lock.releaseLock(); } catch (e) {}
+    }
   }
 
   function discoverSnoozed_(cfg, isOverTime, stats) {
@@ -671,6 +940,12 @@ var RR = (function () {
   function backtest() {
     var start = nowMs_();
     var cfg = RRStore.getConfig();
+    var lock = LockService.getScriptLock();
+    if (!lock.tryLock(5000)) {
+      RRStore.logEvent({ level: 'WARN', job: 'backtest', action: 'skipped_lock', details: 'Skipped overlapping execution.', dryRun: cfg.DRY_RUN });
+      return { status: 'skipped_lock' };
+    }
+    try {
     var isOverTime = runtimeGuard_(start, cfg);
     var myEmails = RRGmail.getMyEmails_();
     var lookbackDays = Math.max(1, cfg.LOOKBACK_DAYS);
@@ -744,7 +1019,18 @@ var RR = (function () {
     var summary = formatBacktestSummary_(results);
     RRStore.logEvent({ level: 'INFO', job: 'backtest', action: 'result', details: summary, dryRun: cfg.DRY_RUN });
     Logger.log(summary);
+    try { RRStore.recordBacktestResult(results, summary); } catch (e) {}
+    RRStore.recordJobRun('backtest', { scanned: cases.length, errors: 0 }, nowMs_()-start, true, 'cases=' + cases.length);
+    writeWeeklyDigest_(cfg);
+    maybeWriteDailySummary_(cfg);
     return { summary: summary, results: results };
+    } catch (e) {
+      RRStore.logEvent({ level: 'ERROR', job: 'backtest', action: 'error', details: String(e && e.stack || e), dryRun: cfg.DRY_RUN });
+      try { RRStore.recordJobRun('backtest', { errors: 1 }, nowMs_()-start, false, String(e)); } catch (e2) {}
+      throw e;
+    } finally {
+      try { lock.releaseLock(); } catch (e) {}
+    }
   }
 
   function evalCase_(c, thresholdHours, cfg, out) {

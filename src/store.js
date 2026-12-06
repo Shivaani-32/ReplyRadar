@@ -14,7 +14,8 @@ var RRStore = (function () {
     Waiting: ['threadId', 'contactKey', 'subject', 'lastSentMs', 'expectedHours', 'k', 'status', 'lastPingMs', 'pingCount', 'nextEligibleMs', 'lastOutcome', 'createdMs', 'updatedMs'],
     Snoozed: ['threadId', 'subject', 'requiredMinutes', 'snoozedAtMs', 'status', 'returnedAtMs', 'updatedMs'],
     Checkpoint: ['job', 'cursor', 'updatedMs', 'extraJson'],
-    Log: ['ts', 'iso', 'level', 'job', 'action', 'threadId', 'contact', 'details', 'dryRun']
+    Log: ['ts', 'iso', 'level', 'job', 'action', 'threadId', 'contact', 'details', 'dryRun'],
+    Summary: ['date', 'job', 'lastSuccessIso', 'runs', 'threadsScanned', 'remindersTriggered', 'repliesDetected', 'snoozedReturned', 'samplesAdded', 'errors', 'durationMs', 'lastDetails']
   };
 
   var DEFAULT_CONFIG = {
@@ -38,7 +39,10 @@ var RRStore = (function () {
     IGNORE_SENDERS_REGEX: { value: 'no-?reply|noreply|newsletter|mailer-daemon|postmaster|notifications?@|digest@|updates?@', description: 'Regex for senders to ignore.' },
     BATCH_SIZE_THREADS: { value: '25', description: 'Threads processed per run before checkpointing.' },
     MAX_RUNTIME_MS: { value: '270000', description: 'Stop before this runtime (ms) to stay under 6-min limit.' },
-    FREE_SLOT_LOOKAHEAD_MIN: { value: '120', description: 'Minutes ahead to scan calendar for a fitting gap.' }
+    FREE_SLOT_LOOKAHEAD_MIN: { value: '120', description: 'Minutes ahead to scan calendar for a fitting gap.' },
+    REMINDER_COOLDOWN_HOURS: { value: '24', description: 'Minimum hours between nudges for the same thread (prevents duplicates).' },
+    SLA_RULES: { value: '', description: 'Optional SLA overrides: "alice@example.com=4, *@client.com=8" (hours). Exact email wins over domain.' },
+    MEETING_AWARE_DEFERRAL: { value: 'true', description: 'If true, defer nudges while you are in a calendar meeting.' }
   };
 
   function getScriptProp_(key) {
@@ -233,7 +237,10 @@ var RRStore = (function () {
       IGNORE_SENDERS_REGEX: String(raw.IGNORE_SENDERS_REGEX || 'noreply|no-reply|newsletter'),
       BATCH_SIZE_THREADS: toInt(raw.BATCH_SIZE_THREADS, 25),
       MAX_RUNTIME_MS: toInt(raw.MAX_RUNTIME_MS, 270000),
-      FREE_SLOT_LOOKAHEAD_MIN: toInt(raw.FREE_SLOT_LOOKAHEAD_MIN, 120)
+      FREE_SLOT_LOOKAHEAD_MIN: toInt(raw.FREE_SLOT_LOOKAHEAD_MIN, 120),
+      REMINDER_COOLDOWN_HOURS: toNum(raw.REMINDER_COOLDOWN_HOURS, 24),
+      SLA_RULES: String(raw.SLA_RULES || ''),
+      MEETING_AWARE_DEFERRAL: toBool(raw.MEETING_AWARE_DEFERRAL, true)
     };
   }
 
@@ -530,12 +537,137 @@ var RRStore = (function () {
 
   function clearAllDataSheets() {
     var ss = getSpreadsheet_();
-    ['Contacts', 'Waiting', 'Snoozed', 'Checkpoint', 'Log'].forEach(function (name) {
+    ['Contacts', 'Waiting', 'Snoozed', 'Checkpoint', 'Log', 'Summary'].forEach(function (name) {
       var sheet = ss.getSheetByName(name);
       if (!sheet) return;
       var last = sheet.getLastRow();
       if (last > 1) sheet.deleteRows(2, last - 1);
     });
+  }
+
+  // ---- Summary / monitoring ----
+
+  function normalizeDateCell_(value, tz) {
+    if (Object.prototype.toString.call(value) === '[object Date]' && !isNaN(value.getTime())) {
+      try { return Utilities.formatDate(value, tz || Session.getScriptTimeZone() || 'UTC', 'yyyy-MM-dd'); } catch (e) {}
+      return value.toISOString().slice(0, 10);
+    }
+    var s = String(value || '').trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+    // Handle ISO/date strings
+    var m = s.match(/^(\d{4}-\d{2}-\d{2})/);
+    if (m) return m[1];
+    var d = new Date(s);
+    if (!isNaN(d.getTime())) {
+      try { return Utilities.formatDate(d, tz || Session.getScriptTimeZone() || 'UTC', 'yyyy-MM-dd'); } catch (e2) {}
+      return d.toISOString().slice(0, 10);
+    }
+    return s;
+  }
+
+  function recordJobRun(job, stats, durationMs, ok, details) {
+    var lock = null;
+    try {
+      lock = LockService.getScriptLock();
+      lock.tryLock(5000); // best-effort; still safe if not acquired
+    } catch (e) { lock = null; }
+    try {
+    var cfg = getConfig();
+    var tz = cfg.TIMEZONE || Session.getScriptTimeZone() || 'UTC';
+    var dateStr = getTodayDateStr_(tz);
+    var sheet = getSheet_('Summary');
+    var headers = getHeaders_(sheet);
+    var lastRow = sheet.getLastRow();
+    var matchingRows = []; // {rowIndex, obj}
+    if (lastRow >= 2) {
+      var values = sheet.getRange(2, 1, lastRow - 1, headers.length).getValues();
+      for (var i = 0; i < values.length; i++) {
+        var cellDateStr = normalizeDateCell_(values[i][0], tz);
+        if (cellDateStr === String(dateStr) && String(values[i][1]) === String(job)) {
+          matchingRows.push({ rowIndex: i + 2, obj: rowToObject_(headers, values[i]) });
+        }
+      }
+    }
+
+    // Merge any existing duplicate rows for this (date,job) to preserve historical metrics.
+    var prev = {
+      date: dateStr, job: job, lastSuccessIso: '', runs: 0, threadsScanned: 0, remindersTriggered: 0,
+      repliesDetected: 0, snoozedReturned: 0, samplesAdded: 0, errors: 0, durationMs: 0, lastDetails: ''
+    };
+    if (matchingRows.length > 0) {
+      matchingRows.forEach(function (mrow) {
+        var p = mrow.obj || {};
+        prev.runs = toInt(prev.runs, 0) + toInt(p.runs, 0);
+        prev.threadsScanned = toInt(prev.threadsScanned, 0) + toInt(p.threadsScanned, 0);
+        prev.remindersTriggered = toInt(prev.remindersTriggered, 0) + toInt(p.remindersTriggered, 0);
+        prev.repliesDetected = toInt(prev.repliesDetected, 0) + toInt(p.repliesDetected, 0);
+        prev.snoozedReturned = toInt(prev.snoozedReturned, 0) + toInt(p.snoozedReturned, 0);
+        prev.samplesAdded = toInt(prev.samplesAdded, 0) + toInt(p.samplesAdded, 0);
+        prev.errors = toInt(prev.errors, 0) + toInt(p.errors, 0);
+        prev.durationMs = toInt(prev.durationMs, 0) + toInt(p.durationMs, 0);
+        // keep latest success/details
+        if (String(p.lastSuccessIso || '') > String(prev.lastSuccessIso || '')) prev.lastSuccessIso = p.lastSuccessIso;
+        if (p.lastDetails) prev.lastDetails = p.lastDetails;
+      });
+    }
+    var m = (typeof RRCore !== 'undefined' && RRCore.normalizeJobMetrics) ? RRCore.normalizeJobMetrics(stats) : (stats || {});
+    var next = {
+      date: dateStr,
+      job: job,
+      lastSuccessIso: ok ? new Date().toISOString() : (prev.lastSuccessIso || ''),
+      runs: toInt(prev.runs, 0) + 1,
+      threadsScanned: toInt(prev.threadsScanned, 0) + toInt(m.scanned != null ? m.scanned : (stats && stats.scanned), 0),
+      remindersTriggered: toInt(prev.remindersTriggered, 0) + toInt(m.reminders != null ? m.reminders : (stats && stats.pinged), 0),
+      repliesDetected: toInt(prev.repliesDetected, 0) + toInt(m.replies != null ? m.replies : (stats && stats.replied), 0),
+      snoozedReturned: toInt(prev.snoozedReturned, 0) + toInt(m.returned != null ? m.returned : (stats && stats.returned), 0),
+      samplesAdded: toInt(prev.samplesAdded, 0) + toInt(m.samplesAdded != null ? m.samplesAdded : (stats && stats.samplesAdded), 0),
+      errors: toInt(prev.errors, 0) + toInt(m.errors != null ? m.errors : (stats && stats.errors), 0) + (ok ? 0 : 1),
+      durationMs: toInt(prev.durationMs, 0) + toInt(durationMs, 0),
+      lastDetails: truncate_(details || '', 500)
+    };
+    var row = objectToRow_(headers, next);
+    if (matchingRows.length === 0) {
+      sheet.appendRow(row);
+    } else {
+      // Update first matching row with merged totals.
+      sheet.getRange(matchingRows[0].rowIndex, 1, 1, headers.length).setValues([row]);
+      // Remove extra duplicate rows (metrics already merged above) from bottom to top.
+      for (var d = matchingRows.length - 1; d >= 1; d--) {
+        try { sheet.deleteRow(matchingRows[d].rowIndex); } catch (e3) { /* preserve if delete fails */ }
+      }
+    }
+
+    // also store last run status in checkpoint
+    setCheckpoint('job_status_' + job, ok ? 'ok' : 'error', {
+      lastRunIso: new Date().toISOString(),
+      lastSuccessIso: next.lastSuccessIso,
+      durationMs: toInt(durationMs, 0),
+      ok: !!ok,
+      details: truncate_(details || '', 1000),
+      stats: stats || {}
+    });
+    return next;
+    } finally {
+      try { if (lock) lock.releaseLock(); } catch (e4) {}
+    }
+  }
+
+  function getJobStatus(job) {
+    var cp = getCheckpoint('job_status_' + job);
+    return cp.extra || {};
+  }
+
+  function recordBacktestResult(results, summary) {
+    setCheckpoint('last_backtest', 'ok', {
+      atIso: new Date().toISOString(),
+      results: results,
+      summary: truncate_(summary || '', 5000)
+    });
+  }
+
+  function getLastBacktestResult() {
+    var cp = getCheckpoint('last_backtest');
+    return cp.extra || null;
   }
 
   return {
@@ -564,6 +696,14 @@ var RRStore = (function () {
     getRemindersSentToday: getRemindersSentToday,
     incrementRemindersSentToday: incrementRemindersSentToday,
     getTodayDateStr_: getTodayDateStr_,
-    clearAllDataSheets: clearAllDataSheets
+    clearAllDataSheets: clearAllDataSheets,
+    recordJobRun: recordJobRun,
+    getJobStatus: getJobStatus,
+    recordBacktestResult: recordBacktestResult,
+    getLastBacktestResult: getLastBacktestResult
   };
 })();
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = RRStore;
+}

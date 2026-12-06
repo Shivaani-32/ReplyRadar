@@ -266,3 +266,69 @@ test('parseWorkHours and parseWorkDays', () => {
   const days2 = core.parseWorkDays('Mon,Wed,Fri');
   assert.deepEqual(Object.keys(days2).sort(), ['1', '3', '5']);
 });
+
+test('triggerPlan defines required automated schedules', () => {
+  const plan = core.triggerPlan();
+  const by = Object.fromEntries(plan.map(p => [p.handler, p.schedule]));
+  assert.deepEqual(by.runFollowUps, { type: 'hours', every: 1 });
+  assert.deepEqual(by.runFreeSlots, { type: 'minutes', every: 15 });
+  assert.deepEqual(by.learnFromHistory, { type: 'days', every: 1, atHour: 3 });
+  assert.deepEqual(by.backtest, { type: 'weeks', every: 1, onWeekDay: 'SUNDAY', atHour: 4 });
+});
+
+test('canPingNow enforces reminder cooldown (prevents duplicates)', () => {
+  const now = Date.UTC(2026, 5, 1, 12, 0, 0);
+  assert.equal(core.canPingNow({ lastPingMs: 0, nowMs: now, cooldownHours: 24 }).ok, true);
+  assert.equal(core.canPingNow({ lastPingMs: now - 23 * 3600000, nowMs: now, cooldownHours: 24 }).ok, false);
+  assert.equal(core.canPingNow({ lastPingMs: now - 24 * 3600000, nowMs: now, cooldownHours: 24 }).ok, true);
+  assert.equal(core.canPingNow({ lastPingMs: now - 48 * 3600000, nowMs: now, cooldownHours: 24 }).ok, true);
+});
+
+test('normalizeJobMetrics fills defaults and maps pinged/replied', () => {
+  const m = core.normalizeJobMetrics({ scanned: 10, pinged: 2, replied: 1, errors: 0 });
+  assert.equal(m.scanned, 10);
+  assert.equal(m.reminders, 2);
+  assert.equal(m.replies, 1);
+  assert.equal(m.errors, 0);
+  assert.equal(m.samplesAdded, 0);
+});
+
+test('parseSlaRules and matchSlaHours support contact and domain overrides', () => {
+  const rules = core.parseSlaRules('alice@example.com=4, *@client.com=8, vip.co=12');
+  assert.equal(core.matchSlaHours('alice@example.com', rules), 4); // exact wins
+  assert.equal(core.matchSlaHours('bob@client.com', rules), 8);
+  assert.equal(core.matchSlaHours('ceo@vip.co', rules), 12);
+  assert.equal(core.matchSlaHours('nobody@other.com', rules), null);
+});
+
+test('effectiveThresholdHours uses SLA override when present', () => {
+  const adaptive = core.effectiveThresholdHours({ expectedHours: 10, k: 1.5, minWaitHours: 12, slaHours: null });
+  assert.deepEqual({ thresholdHours: adaptive.thresholdHours, source: adaptive.source }, { thresholdHours: 15, source: 'adaptive' });
+  const sla = core.effectiveThresholdHours({ expectedHours: 10, k: 1.5, minWaitHours: 12, slaHours: 4 });
+  assert.deepEqual({ thresholdHours: sla.thresholdHours, source: sla.source }, { thresholdHours: 12, source: 'sla' }); // floored by minWaitHours
+  const sla2 = core.effectiveThresholdHours({ expectedHours: 10, k: 1.5, minWaitHours: 12, slaHours: 24 });
+  assert.equal(sla2.thresholdHours, 24);
+});
+
+test('isInMeetingNow detects overlap with current time', () => {
+  const now = Date.UTC(2026, 5, 1, 12, 0, 0);
+  const busy = [{ startMs: now - 60000, endMs: now + 60000 }];
+  assert.equal(core.isInMeetingNow(busy, now), true);
+  assert.equal(core.isInMeetingNow(busy, now + 2 * 60000), false);
+  assert.equal(core.isInMeetingNow([], now), false);
+});
+
+test('aggregateSummaryRows sums real job rows for the day (regression: no zeroed summary)', () => {
+  const rows = [
+    { date: '2026-12-06', job: 'runFollowUps', runs: 1, threadsScanned: 10, remindersTriggered: 2, repliesDetected: 1, snoozedReturned: 0, samplesAdded: 0, errors: 0 },
+    { date: '2026-12-06', job: 'runFreeSlots', runs: 2, threadsScanned: 0, remindersTriggered: 0, repliesDetected: 0, snoozedReturned: 1, samplesAdded: 0, errors: 0 },
+    { date: '2026-12-05', job: 'runFollowUps', runs: 9, threadsScanned: 99, remindersTriggered: 9, repliesDetected: 9, snoozedReturned: 9, samplesAdded: 9, errors: 9 },
+  ];
+  assert.deepEqual(core.aggregateSummaryRows(rows, '2026-12-06'), {
+    runs: 3, threadsScanned: 10, remindersTriggered: 2, repliesDetected: 1, snoozedReturned: 1, samplesAdded: 0, errors: 0
+  });
+  assert.deepEqual(core.aggregateSummaryRows(rows, '2099-01-01'), {
+    runs: 0, threadsScanned: 0, remindersTriggered: 0, repliesDetected: 0, snoozedReturned: 0, samplesAdded: 0, errors: 0
+  });
+});
+

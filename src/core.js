@@ -94,11 +94,12 @@ var RRCore = (function () {
         var contact = normalizeEmail(r.from);
         if (!contact || isIgnoredSender(contact, ignoreRegexStr)) continue;
         var hours = (r.dateMs - m.dateMs) / (1000 * 60 * 60);
-        if (hours >= minHours && hours <= maxHours) {
+        if (isFinite(hours) && hours >= minHours && hours <= maxHours) {
           out.push({ contact: contact, hours: hours, sentMs: m.dateMs, replyMs: r.dateMs });
+          found = true;
+          break; // only the first real reply counts for this sent message
         }
-        found = true;
-        break; // only the first real reply counts for this sent message
+        // Invalid timestamp/sample: skip and keep looking for a valid reply.
       }
     }
     return out;
@@ -554,6 +555,149 @@ var RRCore = (function () {
     return new Date(ms).toISOString();
   }
 
+  /**
+   * Desired trigger plan (pure data). Used by setup() to create/update triggers.
+   * schedule: { type: 'hours', every: N } | { type: 'minutes', every: N } | { type: 'days', every: 1, atHour: H } | { type: 'weeks', every: 1, onWeekDay, atHour }
+   */
+  function triggerPlan() {
+    return [
+      { handler: 'runFollowUps', schedule: { type: 'hours', every: 1 } },
+      { handler: 'runFreeSlots', schedule: { type: 'minutes', every: 15 } },
+      { handler: 'learnFromHistory', schedule: { type: 'days', every: 1, atHour: 3 } },
+      { handler: 'backtest', schedule: { type: 'weeks', every: 1, onWeekDay: 'SUNDAY', atHour: 4 } }
+    ];
+  }
+
+  /**
+   * Decide whether to nudge now given last ping and cooldown.
+   */
+  function canPingNow(args) {
+    args = args || {};
+    var lastPingMs = num(args.lastPingMs, 0);
+    var nowMs = num(args.nowMs, Date.now());
+    var cooldownHours = num(args.cooldownHours, 24);
+    if (!lastPingMs) return { ok: true, reason: 'never_pinged' };
+    var hoursSince = (nowMs - lastPingMs) / 3600000;
+    if (hoursSince < cooldownHours) return { ok: false, reason: 'cooldown', hoursSince: hoursSince };
+    return { ok: true, reason: 'cooldown_elapsed', hoursSince: hoursSince };
+  }
+
+  /**
+   * Normalize a job metrics object for logging/summary.
+   */
+  function normalizeJobMetrics(metrics) {
+    metrics = metrics || {};
+    return {
+      scanned: Math.max(0, num(metrics.scanned, 0)),
+      reminders: Math.max(0, num(metrics.reminders || metrics.pinged, 0)),
+      replies: Math.max(0, num(metrics.replies || metrics.replied, 0)),
+      returned: Math.max(0, num(metrics.returned, 0)),
+      samplesAdded: Math.max(0, num(metrics.samplesAdded, 0)),
+      errors: Math.max(0, num(metrics.errors, 0)),
+      deferred: Math.max(0, num(metrics.deferred, 0)),
+      ghosted: Math.max(0, num(metrics.ghosted, 0)),
+      newWaiting: Math.max(0, num(metrics.newWaiting, 0)),
+      discovered: Math.max(0, num(metrics.discovered, 0))
+    };
+  }
+
+  /**
+   * Parse SLA rules from a string.
+   * Format: comma/newline separated entries like:
+   *   alice@example.com=4
+   *   *@client.com=8
+   *   client.com=12
+   * Returns array of { pattern, hours }.
+   */
+  function parseSlaRules(str) {
+    if (!str || typeof str !== 'string') return [];
+    return str.split(/[\n,]+/).map(function (part) {
+      var s = part.trim();
+      if (!s) return null;
+      var m = s.match(/^(.+?)\s*=\s*(\d+(?:\.\d+)?)\s*h?$/i);
+      if (!m) return null;
+      var pattern = m[1].trim().toLowerCase();
+      var hours = Number(m[2]);
+      if (!isFinite(hours) || hours <= 0) return null;
+      return { pattern: pattern, hours: hours };
+    }).filter(Boolean);
+  }
+
+  /**
+   * Match SLA override for a contact email. Returns hours or null.
+   * Supports exact email, @domain, *@domain, domain.
+   */
+  function matchSlaHours(email, rules) {
+    var e = normalizeEmail(email);
+    if (!e) return null;
+    var domain = emailDomain(e);
+    var best = null;
+    (rules || []).forEach(function (r) {
+      if (!r || !r.pattern) return;
+      var p = String(r.pattern).toLowerCase();
+      var match = false;
+      if (p === e) match = true;
+      else if (p === domain) match = true;
+      else if (p === '*@' + domain) match = true;
+      else if (p.indexOf('@') === 0 && p.slice(1) === domain) match = true;
+      if (match) {
+        // exact email wins over domain
+        if (best === null || p === e || (best.pattern !== e && p.indexOf('@') !== -1)) best = r;
+      }
+    });
+    return best ? best.hours : null;
+  }
+
+  /**
+   * Determine effective threshold with optional SLA override.
+   */
+  function effectiveThresholdHours(args) {
+    args = args || {};
+    var base = overdueThresholdHours(args.expectedHours, args.k, args.minWaitHours);
+    var slaHours = (args.slaHours === null || args.slaHours === undefined) ? null : num(args.slaHours, NaN);
+    if (slaHours !== null && isFinite(slaHours) && slaHours > 0) {
+      return { thresholdHours: Math.max(num(args.minWaitHours, 12), slaHours), source: 'sla', baseThresholdHours: base };
+    }
+    return { thresholdHours: base, source: 'adaptive', baseThresholdHours: base };
+  }
+
+  /**
+   * Meeting-aware deferral: if busy intervals overlap now, defer.
+   */
+  function isInMeetingNow(busyIntervals, nowMs) {
+    var now = num(nowMs, Date.now());
+    return (busyIntervals || []).some(function (it) {
+      return it && num(it.startMs, 0) <= now && num(it.endMs, 0) > now;
+    });
+  }
+
+  /**
+   * Aggregate Summary sheet rows for a given date (yyyy-mm-dd).
+   * rows: array of objects with numeric/string fields.
+   */
+  function aggregateSummaryRows(rows, dateStr) {
+    var totals = { runs:0, threadsScanned:0, remindersTriggered:0, repliesDetected:0, snoozedReturned:0, samplesAdded:0, errors:0 };
+    function normDate(v) {
+      if (Object.prototype.toString.call(v) === '[object Date]' && !isNaN(v.getTime())) return v.toISOString().slice(0,10);
+      var s = String(v || '').trim();
+      var m = s.match(/^(\d{4}-\d{2}-\d{2})/);
+      return m ? m[1] : s;
+    }
+    var want = normDate(dateStr);
+    (rows || []).forEach(function (row) {
+      if (!row) return;
+      if (normDate(row.date) !== want) return;
+      totals.runs += num(row.runs, 0);
+      totals.threadsScanned += num(row.threadsScanned, 0);
+      totals.remindersTriggered += num(row.remindersTriggered, 0);
+      totals.repliesDetected += num(row.repliesDetected, 0);
+      totals.snoozedReturned += num(row.snoozedReturned, 0);
+      totals.samplesAdded += num(row.samplesAdded, 0);
+      totals.errors += num(row.errors, 0);
+    });
+    return totals;
+  }
+
   return {
     median: median,
     normalizeEmail: normalizeEmail,
@@ -578,7 +722,15 @@ var RRCore = (function () {
     parseTimeHM: parseTimeHM,
     fmtIso: fmtIso,
     num: num,
-    clamp: clamp
+    clamp: clamp,
+    triggerPlan: triggerPlan,
+    canPingNow: canPingNow,
+    normalizeJobMetrics: normalizeJobMetrics,
+    parseSlaRules: parseSlaRules,
+    matchSlaHours: matchSlaHours,
+    effectiveThresholdHours: effectiveThresholdHours,
+    isInMeetingNow: isInMeetingNow,
+    aggregateSummaryRows: aggregateSummaryRows
   };
 })();
 

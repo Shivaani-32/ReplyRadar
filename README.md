@@ -34,14 +34,31 @@ It has two modules that share one config and one data store (a Google Sheet name
 ```
 appsscript.json
 .clasp.json.example
+.claspignore
 src/
   core.js      # Pure logic (no Apps Script calls) — used by Node tests
-  store.js     # Google Sheet storage (Config/Contacts/Waiting/Snoozed/Checkpoint/Log)
+  store.js     # Google Sheet storage (Config/Contacts/Waiting/Snoozed/Checkpoint/Log/Summary)
   gmail.js     # Gmail read/label/move helpers
   calendar.js  # Calendar busy intervals
   main.js      # Entry points: setup/teardown/learnFromHistory/runFollowUps/runFreeSlots/backtest
 tests/
-  core.test.js # node:test unit tests for core logic
+  core.test.js     # core unit tests
+  learning.test.js # isolated learning/summary regression tests (mocked GAS services)
+```
+
+## Architecture
+```text
+Gmail (sent threads/labels) ──┐
+                              ├─> Apps Script (ReplyRadar) ──> Gmail labels/inbox/archive (only when DRY_RUN=false)
+Calendar (busy/free) ─────────┘            │
+                                           ├─> Google Sheet "ReplyRadar Data" (config/state/log/summary)
+                                           └─> Time-driven triggers (hourly/15min/daily/weekly)
+
+core.js  = pure rules/math (testable in Node)
+store.js = Sheet persistence + metrics
+gmail.js = Gmail read/actions
+calendar.js = Calendar busy windows
+main.js  = orchestration, locks, checkpoints, triggers
 ```
 
 ## Setup (run these yourself)
@@ -49,7 +66,7 @@ Prereqs: Node.js (for tests), `clasp` installed (`npm i -g @google/clasp`).
 
 1. **Run unit tests locally (safe, no Gmail access):**
    ```bash
-   cd /Users/shivaani/ReplyRadar
+   cd ReplyRadar
    node --test
    ```
    Expected: all tests pass.
@@ -77,12 +94,13 @@ Prereqs: Node.js (for tests), `clasp` installed (`npm i -g @google/clasp`).
    ```
 
 6. **Run `setup()` once** from the editor (select `setup` function, click Run). Approve permissions.
-   - Creates the "ReplyRadar Data" spreadsheet (tabs: Config, Contacts, Waiting, Snoozed, Checkpoint, Log).
+   - Creates the "ReplyRadar Data" spreadsheet (tabs: Config, Contacts, Waiting, Snoozed, Checkpoint, Log, Summary).
    - Creates labels: `RR/waiting`, `RR/overdue`, `RR/ghosted`, `RR/returned`, `RR/free-15`, `RR/free-30`, `RR/free-60`.
-   - Creates time-driven triggers:
-     - hourly `runFollowUps`
-     - hourly `runFreeSlots`
-     - daily `learnFromHistory`
+   - Creates/refreshes managed time-driven triggers automatically (idempotent; rerun `setup()` safely to repair schedules/duplicates):
+     - `runFollowUps` — every 1 hour
+     - `runFreeSlots` — every 15 minutes (work-day/work-hour window checks apply inside the job)
+     - `learnFromHistory` — daily at 03:00 (script timezone)
+     - `backtest` — weekly Sunday at 04:00 (script timezone)
    - Logs the spreadsheet URL.
 
 7. **Run `learnFromHistory()`** (optional but recommended) to seed contact reply-time stats from the last 90 days.
@@ -121,6 +139,18 @@ Prereqs: Node.js (for tests), `clasp` installed (`npm i -g @google/clasp`).
 | `BATCH_SIZE_THREADS` | `25` | Threads per batch |
 | `MAX_RUNTIME_MS` | `270000` | Stop before ~5 min |
 | `FREE_SLOT_LOOKAHEAD_MIN` | `120` | (reserved) calendar lookahead |
+| `REMINDER_COOLDOWN_HOURS` | `24` | Min hours between nudges for the same thread (prevents duplicate reminders) |
+| `SLA_RULES` | *(empty)* | Optional SLA overrides: `alice@example.com=4, *@client.com=8` (hours). Exact email wins over domain |
+| `MEETING_AWARE_DEFERRAL` | `true` | Defer nudges while you are currently in a meeting (calendar-aware) |
+
+## Automation & monitoring
+
+- **Fully automated:** after `setup()`, triggers run the jobs on schedule (no manual execution needed).
+- **Idempotent triggers:** `setup()` removes managed RR triggers and recreates the desired plan, preventing duplicates and updating obsolete schedules.
+- **Overlap protection:** each job uses a Script lock; overlapping runs are skipped safely.
+- **Reliability:** reminders respect daily cap + per-thread cooldown; replied threads are cleared from waiting tracking; snoozed threads are returned once (status tracked).
+- **Recovery:** batched jobs persist checkpoints and continue on the next scheduled run.
+- **Monitoring (Sheet):** `Log` tab records events/errors; `Summary` tab records per-job daily metrics (runs, scanned, reminders, replies detected, returned, samples added, errors, duration, last success). `backtest()` stores last result in checkpoint and writes a weekly digest (Sheet/log only, no email).
 
 ## How the algorithms work
 
@@ -154,6 +184,18 @@ Notes: adaptive median is computed from the same lookback window (in-sample appr
 2. (Optional) Remove labels manually in Gmail, or enable the Advanced Gmail service and call `RR.teardown({removeLabels:true})` from script.
 3. Delete the "ReplyRadar Data" spreadsheet from Drive if you want.
 4. Remove the Apps Script project (clasp / script.google.com).
+
+## Privacy & security
+- Runs entirely inside your Google account (Apps Script + Google Sheet). No external server, no AI, no tracking pixels.
+- No email sending, deleting, or trashing. Gmail mutations are limited to labels/archive/move-to-inbox/mark-unread.
+- `DRY_RUN=true` by default logs intended actions without Gmail mutations.
+- `HASH_CONTACTS=true` stores hashed contact keys instead of raw emails.
+- Do not commit `.clasp.json`, tokens, spreadsheet IDs, or personal mailbox data.
+
+## Validation status (honest)
+- **Automated (verified in this repo):** Node unit/integration-style tests for pure logic and mocked store/summary flows (`node --test`).
+- **Manually verified by user in Apps Script (reported):** setup/trigger runs and core flows exercised separately.
+- **Not independently live-verified by this agent:** real Gmail/Calendar trigger execution in your account. Run DRY_RUN first.
 
 ## Known limits
 - **Apps Script quotas:** 6 min/execution, 20 triggers/user/script, Script Properties 500 KB total. Processing is batched with checkpoints.
