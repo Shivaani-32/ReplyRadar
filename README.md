@@ -1,192 +1,173 @@
 # ReplyRadar
 
-**An adaptive Gmail follow-up assistant that helps you stay on top of conversations without sending emails on your behalf.**
+**An adaptive Gmail follow-up assistant that brings unanswered conversations back to your attention at the right time.**
 
-ReplyRadar monitors unanswered emails, learns your typical response patterns, and brings important conversations back to your attention at the right time. It can also snooze conversations until you have a suitable free slot in your Google Calendar.
+ReplyRadar monitors email conversations, learns contact response patterns, and uses Google Calendar to help manage follow-ups and snoozed emails.
 
-Built using Google Apps Script, Gmail, Google Calendar, and Google Sheets — with no external backend or AI service.
+Built using Google Apps Script, Gmail, Google Calendar, and Google Sheets. No external backend or AI service required.
 
 ## Features
 
-### 1. Adaptive Email Follow-ups
-- Detects sent email conversations where the recipient hasn't replied.
-- Learns typical response times for individual contacts using historical email interactions.
-- Calculates follow-up thresholds based on contact response patterns.
+### Adaptive Email Follow-ups
+- Detects sent conversations where the recipient hasn't replied.
+- Learns typical response times from historical email interactions.
+- Calculates personalized follow-up thresholds.
 - Resurfaces overdue conversations in your Gmail inbox.
 - Stops tracking conversations when a reply arrives.
-- Adjusts reminder aggressiveness using feedback from previous reminders.
-- Supports VIP and SLA-based follow-up overrides.
+- Adjusts reminder behavior based on previous outcomes.
+- Supports VIP and SLA-based overrides.
 
-### 2. Calendar-Aware Follow-ups
+### Calendar-Aware Follow-ups
 - Checks Google Calendar before resurfacing conversations.
-- Avoids interrupting you during meetings.
-- Uses configurable working hours and working days.
+- Avoids reminders during meetings.
+- Supports configurable working hours and working days.
 
-### 3. Free-Slot Snooze
-- Label conversations with `RR/free-15`, `RR/free-30`, or `RR/free-60`.
-- ReplyRadar archives and records these conversations.
-- Checks your Google Calendar for suitable free slots.
-- Returns snoozed conversations to your inbox when an eligible gap is available.
-- Prevents repeated resurfacing through cooldowns and per-slot limits.
+### Free-Slot Snooze
+- Label emails with `RR/free-15`, `RR/free-30`, or `RR/free-60`.
+- Archives and records the selected conversations.
+- Checks Calendar for suitable free slots.
+- Returns conversations to your inbox when an eligible gap is available.
 
-### 4. Adaptive Learning
+### Adaptive Learning
 - Analyzes historical email interactions.
 - Calculates contact-specific response-time patterns.
-- Adjusts follow-up thresholds based on reminder outcomes.
-- Uses configurable defaults when insufficient historical data is available.
+- Uses default thresholds when insufficient historical data is available.
 
-### 5. Monitoring and Reporting
-- Tracks scheduled job executions.
-- Records follow-up decisions and outcomes.
+### Monitoring and Reporting
+- Records scheduled job executions.
+- Tracks follow-up decisions and outcomes.
 - Maintains summary statistics in Google Sheets.
-- Includes historical backtesting to evaluate follow-up behavior.
-
-## How It Works
-
-1. ReplyRadar scans your sent Gmail conversations.
-2. It identifies conversations where you sent the last message.
-3. It estimates when a response should normally arrive.
-4. It checks follow-up eligibility, cooldowns, daily limits, and calendar availability.
-5. Eligible conversations are resurfaced in your inbox.
-6. When a reply arrives, tracking stops.
-
-For free-slot snoozing, ReplyRadar checks your calendar and returns labeled conversations when a suitable gap is found.
+- Provides historical backtesting.
 
 ## Tech Stack
 
-- **Backend:** Google Apps Script (JavaScript)
-- **Email:** Gmail API / GmailApp
-- **Calendar:** Google Calendar
-- **Storage and reporting:** Google Sheets
-- **Testing:** Node.js built-in test runner
-- **Deployment:** Google Apps Script CLI (`clasp`)
-- **Integration:** Google Workspace Gmail Add-on
+- Google Apps Script (JavaScript)
+- Gmail
+- Google Calendar
+- Google Sheets
+- Node.js built-in test runner
+- Google Apps Script CLI (`clasp`)
 
 ## Scheduled Jobs
 
 | Function | Schedule |
 |---|---|
-| `runScheduledJobs` | Hourly (single Workspace add-on dispatcher trigger) |
+| `runScheduledJobs` | Hourly |
 
-`runScheduledJobs` dispatches the following jobs:
+The dispatcher runs:
 
 - `runFollowUps` — every hour
 - `runFreeSlots` — every hour
 - `learnFromHistory` — once per day
 - `backtest` — once per week
 
-This design uses a single time-driven trigger because Google Workspace add-ons have stricter time-trigger limits.
+A single hourly trigger is used to stay within Google Workspace add-on trigger limits.
 
-## Getting Started
+## Setup
 
 ### Requirements
 
 - Google account
-- Gmail
-- Google Calendar
-- Google Sheets
 - Node.js and npm
-- Google Apps Script CLI (`clasp`)
+- Gmail and Google Calendar
 
-### 1. Clone the Repository
+### 1. Clone the repository
 
 ```bash
 git clone https://github.com/Shivaani-32/ReplyRadar.git
 cd ReplyRadar
 ```
 
-### 2. Install Dependencies
+### 2. Install dependencies
 
 ```bash
 npm install
 ```
 
-### 3. Install clasp
+### 3. Log in to Google Apps Script
 
 ```bash
-npm install -g @google/clasp
+npx clasp login
 ```
 
-### 4. Sign In to Google
+A browser window will open. Sign in using the Google account you want ReplyRadar to access.
+
+If authentication fails, try:
 
 ```bash
-clasp login
+npx clasp logout
+npx clasp login
 ```
 
-Sign in using the Google account you want ReplyRadar to access.
+### 4. Enable the Apps Script API
 
-### 5. Create Your Apps Script Project
+Open:
 
-Create a standalone Google Apps Script project using your Google account.
+https://script.google.com/home/usersettings
 
-Connect the local project to your Apps Script project using:
+Enable **Google Apps Script API**.
+
+### 5. Create your Apps Script project
+
+From the ReplyRadar project directory, run:
 
 ```bash
-clasp create
+npx clasp create --type standalone --title "ReplyRadar"
 ```
 
-If you already have a project, configure `.clasp.json` with your own Script ID.
+This creates a new Apps Script project and generates a local `.clasp.json` file containing your Script ID.
 
-**Do not commit `.clasp.json` to GitHub.**
+Use your own Google account and project.
 
-### 6. Push the Code
+### 6. Push the code
 
 ```bash
-clasp push
+npx clasp push
 ```
 
-### 7. Deploy the Gmail Add-on
+This uploads the local source files to your Apps Script project.
 
-In the Google Apps Script editor:
+### 7. Open the Apps Script project
+
+```bash
+npx clasp open
+```
+
+### 8. Deploy the Gmail add-on
+
+In the Apps Script editor:
 
 1. Open **Deploy → Test deployments**.
 2. Select **Google Workspace Add-on**.
-3. Select Gmail as the application.
+3. Select Gmail.
 4. Install the test deployment.
 5. Open Gmail using the same Google account.
-6. Open ReplyRadar from the right-side add-on panel.
+6. Find ReplyRadar in the right-side panel.
 7. Click **Connect & Set Up ReplyRadar**.
-8. Grant the requested Google permissions.
+8. Grant the requested permissions.
 
-If prompted, click the setup button again after authorization completes.
+If required, click the setup button again after completing authorization.
 
-ReplyRadar will initialize its required labels, spreadsheet storage, and scheduled trigger.
+ReplyRadar initializes its spreadsheet, Gmail labels, and scheduled trigger.
 
-**Note:** This repository provides the add-on implementation. A test deployment is not the same as a publicly published Google Workspace Marketplace add-on.
+**Important:** A test deployment is for testing. Public distribution requires a separate Google Workspace Marketplace publishing process.
 
 ## Configuration
 
-ReplyRadar supports configurable settings, including:
+Settings are maintained in the ReplyRadar spreadsheet.
 
 | Setting | Purpose |
 |---|---|
 | `DRY_RUN` | Preview actions without modifying Gmail |
-| `LOOKBACK_DAYS` | Historical email scanning window |
+| `LOOKBACK_DAYS` | Historical scanning window |
 | `DEFAULT_WAIT_HOURS` | Default follow-up waiting period |
 | `MIN_WAIT_HOURS` | Minimum follow-up threshold |
-| `MIN_SAMPLES` | Minimum historical samples for learning |
+| `MIN_SAMPLES` | Minimum samples required for learning |
 | `MAX_REMINDERS_PER_DAY` | Daily reminder limit |
 | `WORK_HOURS` | Configured working hours |
 | `WORK_DAYS` | Configured working days |
-| `TIMEZONE` | Timezone used for scheduling |
+| `TIMEZONE` | Scheduling timezone |
 | `HASH_CONTACTS` | Option to hash stored contact identifiers |
-
-The configuration can be adjusted through the ReplyRadar spreadsheet.
-
-## Safety and Privacy
-
-ReplyRadar is designed to operate within the user's own Google account.
-
-- Never sends emails.
-- Never deletes or trashes emails.
-- Uses Gmail labels and inbox resurfacing to manage conversations.
-- Starts with `DRY_RUN = TRUE`.
-- Supports cooldowns and daily reminder limits.
-- Uses locking and checkpointing to improve execution reliability.
-- Does not require an external backend.
-- Does not use external AI services or send email content to third-party AI providers.
-
-Google Apps Script execution quotas and runtime limits still apply.
 
 ## Running Tests
 
@@ -196,19 +177,24 @@ Run the test suite locally:
 node --test
 ```
 
-The current reported test result is **42 passing tests, 0 failures**.
+Latest reported result: **42 tests passed, 0 failed.**
 
-## Current Limitations
+## Safety and Privacy
 
-- Adaptive learning requires sufficient historical email interactions.
-- Contact response-time estimates may fall back to configured defaults when there are insufficient samples.
-- Group email conversations can make recipient identification less precise.
-- Calendar availability depends on the events and permissions accessible to the connected Google account.
-- Apps Script quotas and execution limits can affect large inbox scans.
-- Gmail add-on test deployment and public Marketplace publishing are separate steps.
+- Never sends emails.
+- Never deletes or trashes emails.
+- Uses Gmail labels and inbox resurfacing.
+- Starts with `DRY_RUN = TRUE`.
+- Supports cooldowns and daily reminder limits.
+- Uses execution locking and checkpoints.
+- Runs within the user's own Google account.
+- Does not require an external backend or AI service.
+
+Google Apps Script quotas and execution limits apply.
+
 
 ## Project Goal
 
-ReplyRadar aims to make email follow-ups less dependent on memory and manual reminders.
+ReplyRadar reduces the need to manually remember unanswered emails.
 
-Instead of asking you to remember which conversations need attention, it monitors your communication patterns and brings conversations back when they deserve your attention.
+It helps ensure important conversations don't get lost in a busy inbox by bringing them back when they deserve attention.
